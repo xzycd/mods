@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptOrigin, Register, SessionUsage } from 'claude-code'
 
-import type { ContextView, Held, LastCall, Limit, Snapshot, Tallies, Totals } from '../types'
+import type { ContextView, Held, Keep, LastCall, Limit, Snapshot, Tallies, Totals } from '../types'
 
 const snapshot = atom({ plugin: 'usage-hud', key: 'snapshot' } as const, null, { shape: 'snapshot-1' })
 const lastCall = atom({ plugin: 'usage-hud', key: 'lastCall' } as const, null, { shape: 'last-1' })
@@ -11,6 +11,8 @@ const sessionBase = atom({ plugin: 'usage-hud', key: 'sessionBase' } as const, {
 const atScan = atom({ plugin: 'usage-hud', key: 'atScan' } as const, { cacheRead: 0, cacheWrite: 0, input: 0, output: 0 }, { shape: 'atscan-1' })
 const contextView = atom({ plugin: 'usage-hud', key: 'contextView' } as const, null, { shape: 'context-view-1' })
 const held = atom({ plugin: 'usage-hud', key: 'held' } as const, { key: '', at: 0, isPassed: false, band: 0 }, { shape: 'held-1' })
+const keep = atom({ plugin: 'usage-hud', key: 'keep' } as const, { activeAt: 0, pings: 0, isDone: false }, { shape: 'keep-1' })
+const isKept = atom({ plugin: 'usage-hud', key: 'isKept' } as const, true)
 const now = atom({ plugin: 'usage-hud', key: 'now' } as const, 0)
 const isHidden = atom({ plugin: 'usage-hud', key: 'isHidden' } as const, false)
 const isExpanded = atom({ plugin: 'usage-hud', key: 'isExpanded' } as const, false)
@@ -538,6 +540,8 @@ const loadPrefs = async ($: EngineInterface) => {
   if ((await read($, ttlMinutes)) !== minutes) await update($, ttlMinutes, () => minutes)
   const isOn = (await $.store.get('guard')) !== false
   if ((await read($, isGuarded)) !== isOn) await update($, isGuarded, () => isOn)
+  const isKeeping = (await $.store.get('keep')) !== false
+  if ((await read($, isKept)) !== isKeeping) await update($, isKept, () => isKeeping)
   const stored = await $.store.get('theme')
   const name = typeof stored === 'string' ? themeOf(stored).name : EMBER.name
   if ((await read($, theme)) !== name) await update($, theme, () => name)
@@ -551,6 +555,11 @@ const setTtl = async ($: EngineInterface, minutes: number) => {
 const setGuard = async ($: EngineInterface, isOn: boolean) => {
   await update($, isGuarded, () => isOn)
   await $.store.set('guard', isOn)
+}
+
+const setKeep = async ($: EngineInterface, isOn: boolean) => {
+  await update($, isKept, () => isOn)
+  await $.store.set('keep', isOn)
 }
 
 const setTheme = async ($: EngineInterface, name: string) => {
@@ -593,12 +602,68 @@ const riskOf = async ($: EngineInterface, acked: number): Promise<{ risk: Risk |
   return { band, risk: null }
 }
 
+const HOUR = 3600e3
+const KEEP_LEAD = 4 * 60e3
+const KEEP_FOR = 3 * HOUR
+const KEEP_SESSIONS = 2
+const KEEP_LOW = 10
+const KEEP_PROMPT = 'Cache keepalive from the usage HUD while the person is away. You have no tools here. Answer straight away without thinking it over, with only the word: ok'
+
+const asRecent = (v: unknown): Record<string, number> =>
+  typeof v === 'object' && v !== null ? Object.fromEntries(Object.entries(v).filter((x): x is [string, number] => typeof x[1] === 'number')) : {}
+
+const markRecent = async ($: EngineInterface, id: string, at: number) => {
+  const t = await $.clock.now()
+  const kept = Object.entries(asRecent(await $.store.get('keepRecent'))).filter(([k, x]) => k !== id && t - x < KEEP_FOR)
+  await $.store.set('keepRecent', Object.fromEntries(at ? [...kept, [id, at]] : kept))
+}
+
+let isPinging = false
+
+// A read of the cached prefix renews its hour, so one cheap fork near the end keeps a person's pause from costing a full rewrite.
+// Only the person's latest sessions, idle under KEEP_FOR, on the 1h TTL, with a prefix worth keeping and limits to spare.
+const keepWarm = async ($: EngineInterface) => {
+  if (isPinging || !(await read($, isKept))) return
+  const k = await read($, keep)
+  const call = await read($, lastCall)
+  const id = await read($, sessionId)
+  if (!call || !k.activeAt || k.isDone || !id) return
+  if ((await read($, ttlSeen)) !== 60 || (await read($, ttlMinutes)) === 5) return
+  const t = await $.clock.now()
+  const left = call.at + HOUR - t
+  if (left > KEEP_LEAD || left < 15e3 || t - k.activeAt > KEEP_FOR) return
+  const snap = await read($, snapshot)
+  if (contextOf(snap).tokens < COLD_MIN) return
+  if ((snap?.limits ?? []).some(l => 100 - (current(l, t)?.percentUsed ?? 0) <= KEEP_LOW)) return
+  const latest = Object.entries(asRecent(await $.store.get('keepRecent')))
+    .filter(([, at]) => t - at < KEEP_FOR)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, KEEP_SESSIONS)
+  if (!latest.some(([x]) => x === id)) return
+  isPinging = true
+  try {
+    const r = await $.model.fork({ prompt: KEEP_PROMPT }).catch((x: unknown) => x)
+    const prefix = call.cacheRead + call.cacheWrite
+    const got = r && typeof r === 'object' && 'isAnswered' in r ? (r as Awaited<ReturnType<EngineInterface['model']['fork']>>) : null
+    const isRead = got?.isAnswered === true && got.usage.cache_read_input_tokens > 0 && got.usage.cache_read_input_tokens >= prefix / 2
+    if (isRead) await update($, lastCall, c => (c ? { ...c, at: t } : c))
+    await update($, keep, x => (x.activeAt === k.activeAt ? { ...x, pings: x.pings + (isRead ? 1 : 0), isDone: !isRead } : x))
+    await update($, now, () => Date.now())
+    if (!isRead) {
+      const why = !got ? `failed: ${String(r)}` : got.isAnswered ? `read ${compact(got.usage.cache_read_input_tokens)} of ${compact(prefix)} cached tokens` : `got no reply (${got.reason})`
+      $.ui.log(`usage-hud: keepalive stopped for this pause, the fork ${why}`, { to: 'debug' })
+    }
+  } finally {
+    isPinging = false
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'hud',
-      description: 'Toggle the usage HUD; /hud status prints it; /hud guard, /hud theme and /hud ttl change it',
-      argumentHint: '[status | guard on|off | theme <name> | ttl 5|60|auto]',
+      description: 'Toggle the usage HUD; /hud status prints it; /hud guard, /hud keep, /hud theme and /hud ttl change it',
+      argumentHint: '[status | guard on|off | keep on|off | theme <name> | ttl 5|60|auto]',
     })
     const id = await $.session.id().catch(() => '')
     await update($, sessionId, () => id)
@@ -612,6 +677,7 @@ export const register: Register = on => {
     void scan($).catch(() => undefined)
     $.clock.every(60e3, () => scan($).catch(() => undefined))
     $.clock.every(30e3, () => loadPrefs($).catch(() => undefined))
+    $.clock.every(30e3, () => keepWarm($).catch(() => undefined))
     await refresh($)
     void refreshContext($).catch(() => undefined)
     await update($, now, () => Date.now())
@@ -646,6 +712,11 @@ export const register: Register = on => {
         output: u.output_tokens,
       }),
     )
+    if (e.agentId === undefined && !isPinging) {
+      const madeFor = (u.ephemeral_1h_input_tokens ?? 0) > 0 ? 60 : (u.ephemeral_5m_input_tokens ?? 0) > 0 ? 5 : 0
+      if (madeFor) await update($, ttlSeen, () => madeFor)
+      await update($, keep, () => ({ activeAt: sentAt, pings: 0, isDone: false }))
+    }
     if (e.agentId === undefined) {
       const call: LastCall = {
         at: sentAt,
@@ -668,7 +739,17 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       void scan($).catch(() => undefined)
       void refreshContext($).catch(() => undefined)
+      const id = await read($, sessionId)
+      const { activeAt } = await read($, keep)
+      if (id && activeAt && !isPinging) void markRecent($, id, activeAt).catch(() => undefined)
     }
+
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    const id = await read($, sessionId)
+    if (id) await markRecent($, id, 0).catch(() => undefined)
 
     return next(e)
   })
@@ -729,6 +810,15 @@ export const register: Register = on => {
           : 'Cache guard off.',
       }
     }
+    if (word === 'keep') {
+      const isOn = arg === 'on' ? true : arg === 'off' ? false : !(await read($, isKept))
+      await setKeep($, isOn)
+      return {
+        text: isOn
+          ? 'Cache keepalive on: while you are away from one of your two latest sessions, a one-word fork re-reads its 1-hour cache just before it lapses, for up to 3 hours.'
+          : 'Cache keepalive off.',
+      }
+    }
     if (word === 'theme') {
       const picked = arg ? THEMES.find(x => x.name === arg) : nextTheme(await read($, theme))
       if (!picked) return { text: `Usage HUD themes: ${THEMES.map(x => x.name).join(', ')}.` }
@@ -746,16 +836,17 @@ export const register: Register = on => {
         return `${name}: ${left}% left${l.resetsAt ? `, resets in ${span(Date.parse(l.resetsAt) - t)}` : ''}`
       }
       const cacheLeft = at ? at + (await ttlMsOf($)) - t : 0
+      const { pings } = await read($, keep)
       return {
         text: [
           limit('5h', 'five_hour'),
           limit('Week', 'seven_day'),
-          `Cache: ${at ? (cacheLeft > 0 ? `warm for ${countdown(cacheLeft)}` : 'cold') : '—'}`,
+          `Cache: ${at ? (cacheLeft > 0 ? `warm for ${countdown(cacheLeft)}` : 'cold') : '—'}${pings ? `, kept warm ${pings}× while idle` : ''}`,
           `Context: ${Math.round(contextOf(snap).pct)}%`,
         ].join('\n'),
       }
     }
-    if (word) return { text: 'Usage HUD: /hud shows or hides it; /hud status prints the gauges as text; /hud guard on|off, /hud theme <name> and /hud ttl 5|60|auto change it.' }
+    if (word) return { text: 'Usage HUD: /hud shows or hides it; /hud status prints the gauges as text; /hud guard on|off, /hud keep on|off, /hud theme <name> and /hud ttl 5|60|auto change it.' }
     const hidden = await update($, isHidden, h => !h)
     return { text: hidden ? 'Usage HUD hidden. /hud brings it back.' : 'Usage HUD shown.' }
   })
@@ -788,6 +879,7 @@ export const register: Register = on => {
     const ttlMs = await ttlMsOf($)
     const expanded = await read($, isExpanded)
     const isOn = await read($, isGuarded)
+    const isKeeping = await read($, isKept)
 
     const limits = snap?.limits ?? []
     const five = current(limits.find(l => l.kind === 'five_hour'), t)
@@ -962,6 +1054,7 @@ export const register: Register = on => {
             <Box flexDirection="row" alignItems="center" gap={2}>
               {control('ttl', `ttl ${ttlNow}`, () => setTtl($, ttlMin === 0 ? 5 : ttlMin === 5 ? 60 : 0))}
               {control('guard', isOn ? 'guard on' : 'guard off', () => setGuard($, !isOn))}
+              {control('keep', isKeeping ? 'keep on' : 'keep off', () => setKeep($, !isKeeping))}
               {ctxPct >= 50 ? control('compact', 'compact', () => void $.session.compact()) : null}
               {control('theme', th.name, () => setTheme($, nextTheme(th.name).name))}
               {control('hide', 'hide', () => update($, isHidden, () => true))}

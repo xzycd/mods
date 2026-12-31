@@ -23,6 +23,8 @@ export type ContextView = { parts: { name: string; tokens: number }[]; total: nu
 
 export type Held = { key: string; at: number; isPassed: boolean; band: number }
 
+export type Keep = { activeAt: number; pings: number; isDone: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
     'usage-hud': {
@@ -34,6 +36,8 @@ declare module 'claude-code' {
       atScan: Shaped<Totals>
       contextView: Shaped<ContextView | null>
       held: Shaped<Held>
+      keep: Shaped<Keep>
+      isKept: boolean
       now: number
       isHidden: boolean
       isExpanded: boolean
