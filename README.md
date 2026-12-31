@@ -16,7 +16,7 @@ On the desktop app it also notices the pointer. Come within about 20 pixels and 
 
 It levels up as it watches turns finish and gets petted. It starts as a baby and grows at levels 5, 10 and 20. From level 10 it can be reborn: it starts over as a baby with a ★ by its name, and the next new pet is a rare one. It gets hungry over about four hours, when a `feed` button appears. Level, pets, hunger, the streak and the bubble theme are kept across sessions.
 
-`fuse-tree` is a file tree that shows where Claude is working. Files Claude just wrote burn white and cool over ten minutes, uncommitted ones keep a faint glow, and the last three it changed hold fixed rows at the top. Folders stay closed and nothing scrolls unless you ask for it. It's built on [filetree](https://github.com/data-goblin/claude-code-filetree) by Kurt Buhler (MIT); [its README](fuse-tree/README.md) has the settings and what an edit costs.
+`fuse-tree` is a file tree that shows where Claude is working. Files Claude just wrote burn white and cool over ten minutes, uncommitted ones keep a faint glow, and the last three it changed hold fixed rows at the top. Folders stay closed and nothing scrolls unless you ask for it. It's built on [filetree](https://github.com/data-goblin/claude-code-filetree) by Kurt Buhler (MIT); it lives in [its own repo](https://github.com/xzycd/fuse-tree), where the README explains the colours, the settings and what an edit costs.
 
 All three draw as SVG on the desktop app. In the terminal the HUD and the pet fall back to plain text, and the tree to filetree's own look.
 
@@ -66,5 +66,4 @@ Answer `y` to add the marketplace, then pick the user scope so the mods load in 
 ```bash
 claude plugin test usage-hud
 claude plugin test pocket-pet
-claude plugin test fuse-tree
 ```
