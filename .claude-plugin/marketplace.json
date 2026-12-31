@@ -17,7 +17,7 @@
     },
     {
       "name": "fuse-tree",
-      "source": "./fuse-tree",
+      "source": { "source": "github", "repo": "xzycd/fuse-tree" },
       "description": "A file tree beside the chat that glows where Claude is working"
     }
   ]
