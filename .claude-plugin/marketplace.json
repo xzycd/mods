@@ -3,7 +3,7 @@
   "owner": {
     "name": "Audangas"
   },
-  "description": "Claude Code mods for the band above the prompt: a usage HUD and a small pet",
+  "description": "Claude Code mods: a usage HUD and a small pet above the prompt, and a glowing file tree beside the chat",
   "plugins": [
     {
       "name": "usage-hud",
@@ -14,6 +14,11 @@
       "name": "pocket-pet",
       "source": "./pocket-pet",
       "description": "Mochi, a small pet in the band above the prompt that reacts to your session"
+    },
+    {
+      "name": "fuse-tree",
+      "source": "./fuse-tree",
+      "description": "A file tree beside the chat that glows where Claude is working"
     }
   ]
 }
